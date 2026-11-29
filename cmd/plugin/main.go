@@ -2,6 +2,7 @@ package main
 
 import (
 	"C"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -81,14 +82,14 @@ func destination(cfg *config.AMQPConfig) string {
 	return maskPassword(cfg.URL) + " exchange=" + exchange + " routing_key=" + cfg.RoutingKey
 }
 
-// Global plugin state
+// PluginState holds per-instance plugin state. Fluent Bit creates one output
+// instance per [OUTPUT] section; state must not be shared across instances.
 type PluginState struct {
 	config    *config.AMQPConfig
 	publisher publisher
 	wrapper   *cloudevents.Wrapper // nil when CloudEvents is disabled
 }
 
-var pluginState *PluginState
 var logger *zap.SugaredLogger
 
 func initLogger(debug bool) *zap.SugaredLogger {
@@ -160,14 +161,28 @@ func FLBPluginInit(plugin unsafe.Pointer) int {
 		"mode", mode,
 		"destination", destination(cfg))
 
-	pluginState = state
+	output.FLBPluginSetContext(plugin, state)
 	return output.FLB_OK
+}
+
+func getPluginState(ctx unsafe.Pointer) *PluginState {
+	s := output.FLBPluginGetContext(ctx)
+	if s == nil {
+		return nil
+	}
+	state, ok := s.(*PluginState)
+	if !ok {
+		logger.Errorw("Plugin context has unexpected type", "type", fmt.Sprintf("%T", s))
+		return nil
+	}
+	return state
 }
 
 //export FLBPluginFlushCtx
 func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int {
-	if pluginState == nil {
-		logger.Error("Plugin not initialized")
+	state := getPluginState(ctx)
+	if state == nil {
+		logger.Error("Plugin context not found")
 		return output.FLB_ERROR
 	}
 
@@ -189,16 +204,16 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int 
 		timestamp := time.Unix(ts.(output.FLBTime).Unix(), 0)
 
 		var err error
-		if pluginState.wrapper != nil {
-			event, wrapErr := pluginState.wrapper.WrapRecord(timestamp, record, tagStr)
+		if state.wrapper != nil {
+			event, wrapErr := state.wrapper.WrapRecord(timestamp, record, tagStr)
 			if wrapErr != nil {
 				logger.Errorw("Failed to wrap record as CloudEvent", "error", wrapErr)
 				errors++
 				continue
 			}
-			err = pluginState.publisher.PublishCloudEvent(event)
+			err = state.publisher.PublishCloudEvent(event)
 		} else {
-			err = pluginState.publisher.PublishRecord(timestamp, record, tagStr)
+			err = state.publisher.PublishRecord(timestamp, record, tagStr)
 		}
 
 		if err != nil {
@@ -211,7 +226,13 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int 
 	}
 
 	if count > 0 {
-		logger.Infow("Successfully published records", "backend", pluginState.config.Backend, "count", count, "destination", destination(pluginState.config))
+		logger.Infow("Successfully published records", "backend", state.config.Backend, "count", count, "destination", destination(state.config))
+	}
+	// A non-empty chunk that yields no records is otherwise reported as OK with no
+	// log line at all. Name it so a silent drop is visible.
+	if decoded == 0 && length > 0 {
+		logger.Warnw("Flush chunk contained no decodable records", "tag", tagStr, "bytes", int(length),
+			"decode_code", stopCode, "decode_reason", decodeReason(stopCode))
 	}
 	// A non-empty chunk that yields no records is otherwise reported as OK with no
 	// log line at all. Name it so a silent drop is visible.
@@ -231,14 +252,10 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int 
 
 //export FLBPluginExit
 func FLBPluginExit() int {
-	if pluginState != nil {
-		if pluginState.publisher != nil {
-			if err := pluginState.publisher.Close(); err != nil {
-				logger.Errorw("Error closing publisher", "error", err)
-			}
-		}
-		logger.Info("Output plugin shutdown")
-	}
+	// Per-instance state is held in FLB plugin contexts; this hook has no
+	// instance pointer in the current fluent-bit-go API, so we cannot close
+	// individual publishers here. Process exit releases connections.
+	logger.Info("Output plugin shutdown")
 	return output.FLB_OK
 }
 
