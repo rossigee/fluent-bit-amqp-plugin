@@ -2,6 +2,7 @@ package main
 
 import (
 	"C"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -47,15 +48,42 @@ func newPublisher(cfg *config.AMQPConfig) (publisher, error) {
 	return amqp.NewPublisher(cfg)
 }
 
+// decodeReason names a code returned by the Fluent Bit Go decoder's GetRecord.
+// -1 is both a msgpack read error and the normal end of a chunk, so it is named
+// as such rather than as a failure.
+func decodeReason(code int) string {
+	switch code {
+	case 0:
+		return "ok"
+	case -1:
+		return "msgpack read failed or end of chunk"
+	case -2:
+		return "top-level value is not a 2-element array"
+	case -3:
+		return "record body is not a map"
+	case -4:
+		return "metadata array shorter than 2"
+	case -5:
+		return "timestamp has an unknown type"
+	default:
+		return "unknown"
+	}
+}
+
 // destination describes where the plugin publishes, for log messages
 func destination(cfg *config.AMQPConfig) string {
 	if cfg.Backend == config.BackendMQTT {
 		return cfg.MQTT.Broker + " topic=" + cfg.MQTT.Topic
 	}
-	return maskPassword(cfg.URL) + " queue=" + cfg.Queue
+	exchange := cfg.Exchange
+	if exchange == "" {
+		exchange = "(default)"
+	}
+	return maskPassword(cfg.URL) + " exchange=" + exchange + " routing_key=" + cfg.RoutingKey
 }
 
-// PluginState holds per-instance plugin state.
+// PluginState holds per-instance plugin state. Fluent Bit creates one output
+// instance per [OUTPUT] section; state must not be shared across instances.
 type PluginState struct {
 	config    *config.AMQPConfig
 	publisher publisher
@@ -144,6 +172,7 @@ func getPluginState(ctx unsafe.Pointer) *PluginState {
 	}
 	state, ok := s.(*PluginState)
 	if !ok {
+		logger.Errorw("Plugin context has unexpected type", "type", fmt.Sprintf("%T", s))
 		return nil
 	}
 	return state
@@ -153,20 +182,24 @@ func getPluginState(ctx unsafe.Pointer) *PluginState {
 func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int {
 	state := getPluginState(ctx)
 	if state == nil {
-		logger.Error("Plugin not initialized")
+		logger.Error("Plugin context not found")
 		return output.FLB_ERROR
 	}
 
 	dec := output.NewDecoder(data, int(length))
 	count := 0
 	errors := 0
+	decoded := 0
+	stopCode := 0
 	tagStr := C.GoString(tag)
 
 	for {
 		ret, ts, record := output.GetRecord(dec)
 		if ret != 0 {
+			stopCode = ret
 			break
 		}
+		decoded++
 
 		timestamp := time.Unix(ts.(output.FLBTime).Unix(), 0)
 
@@ -195,6 +228,12 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int 
 	if count > 0 {
 		logger.Infow("Successfully published records", "backend", state.config.Backend, "count", count, "destination", destination(state.config))
 	}
+	// A non-empty chunk that yields no records is otherwise reported as OK with no
+	// log line at all. Name it so a silent drop is visible.
+	if decoded == 0 && length > 0 {
+		logger.Warnw("Flush chunk contained no decodable records", "tag", tagStr, "bytes", int(length),
+			"decode_code", stopCode, "decode_reason", decodeReason(stopCode))
+	}
 	logger.Debugw("Published records", "count", count, "errors", errors)
 
 	if errors > 0 {
@@ -207,8 +246,9 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int 
 
 //export FLBPluginExit
 func FLBPluginExit() int {
-	// fluent-bit-go does not expose FLBPluginExitCtx, so per-instance publisher
-	// cleanup cannot be performed here. Process exit releases connections.
+	// Per-instance state is held in FLB plugin contexts; this hook has no
+	// instance pointer in the current fluent-bit-go API, so we cannot close
+	// individual publishers here. Process exit releases connections.
 	logger.Info("Output plugin shutdown")
 	return output.FLB_OK
 }
