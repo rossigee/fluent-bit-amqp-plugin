@@ -229,16 +229,14 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int 
 		logger.Infow("Successfully published records", "backend", state.config.Backend, "count", count, "destination", destination(state.config))
 	}
 	// A non-empty chunk that yields no records is otherwise reported as OK with no
-	// log line at all. Name it so a silent drop is visible.
+	// log line at all. Name it so a silent drop is visible, with the decode error
+	// and the first bytes of the chunk.
 	if decoded == 0 && length > 0 {
+		chunk := C.GoBytes(data, length)
+		decodeErr, head := diagnoseChunk(chunk)
 		logger.Warnw("Flush chunk contained no decodable records", "tag", tagStr, "bytes", int(length),
-			"decode_code", stopCode, "decode_reason", decodeReason(stopCode))
-	}
-	// A non-empty chunk that yields no records is otherwise reported as OK with no
-	// log line at all. Name it so a silent drop is visible.
-	if decoded == 0 && length > 0 {
-		logger.Warnw("Flush chunk contained no decodable records", "tag", tagStr, "bytes", int(length),
-			"decode_code", stopCode, "decode_reason", decodeReason(stopCode))
+			"decode_code", stopCode, "decode_reason", decodeReason(stopCode),
+			"decode_error", decodeErr, "head_hex", head)
 	}
 	logger.Debugw("Published records", "count", count, "errors", errors)
 
