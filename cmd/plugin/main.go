@@ -234,9 +234,16 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, tag *C.char) int 
 	if decoded == 0 && length > 0 {
 		chunk := C.GoBytes(data, length)
 		decodeErr, head := diagnoseChunk(chunk)
-		logger.Warnw("Flush chunk contained no decodable records", "tag", tagStr, "bytes", int(length),
+		dumpPath, dumpErr := dumpUndecodableChunk(undecodableDir, tagStr, chunk)
+		fields := []interface{}{"tag", tagStr, "bytes", int(length),
 			"decode_code", stopCode, "decode_reason", decodeReason(stopCode),
-			"decode_error", decodeErr, "head_hex", head)
+			"decode_error", decodeErr, "head_hex", head}
+		if dumpErr != nil {
+			fields = append(fields, "dump_error", dumpErr.Error())
+		} else if dumpPath != "" {
+			fields = append(fields, "dump_path", dumpPath)
+		}
+		logger.Warnw("Flush chunk contained no decodable records", fields...)
 	}
 	logger.Debugw("Published records", "count", count, "errors", errors)
 
