@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/hex"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -39,5 +40,31 @@ func TestDiagnoseChunkHeadIsCappedAt64Bytes(t *testing.T) {
 	}
 	if !strings.HasPrefix(head, "9101") {
 		t.Fatalf("head = %q, want prefix 9101", head)
+	}
+}
+
+func TestDumpUndecodableChunkWritesAndCaps(t *testing.T) {
+	dir := t.TempDir()
+	path, err := dumpUndecodableChunk(dir, "security.rabbitmq", []byte{0xc1, 0x01})
+	if err != nil {
+		t.Fatalf("dumpUndecodableChunk: %v", err)
+	}
+	if path == "" {
+		t.Fatal("dumpUndecodableChunk returned no path for the first dump")
+	}
+	if strings.Contains(filepath.Base(path), "/") || !strings.HasSuffix(path, ".msgpack") {
+		t.Fatalf("unexpected dump name %q", path)
+	}
+	for i := 1; i < maxUndecodableDumps; i++ {
+		if _, err := dumpUndecodableChunk(dir, "t", []byte{0xc1}); err != nil {
+			t.Fatalf("dump %d: %v", i, err)
+		}
+	}
+	capped, err := dumpUndecodableChunk(dir, "t", []byte{0xc1})
+	if err != nil {
+		t.Fatalf("dump at cap: %v", err)
+	}
+	if capped != "" {
+		t.Fatalf("dump beyond cap returned %q, want no file", capped)
 	}
 }
